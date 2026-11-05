@@ -146,8 +146,8 @@ class ImageStorageManager:
     """
 
     OPENAI_IMAGE_MODELS: tuple[str, str] = (
-        "gpt-image-2.5-flare",
-        "gpt-image-2.5-sunburst",
+        "gpt-image-2.6-flare",
+        "gpt-image-2.6-sunburst",
     )
     DEFAULT_OPENAI_IMAGE_MODEL: str = OPENAI_IMAGE_MODELS[0]
 

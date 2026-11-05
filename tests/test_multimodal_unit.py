@@ -531,7 +531,7 @@ class MultimodalUnitTest(unittest.TestCase):
 
         self.assertIs(result, fake_response)
         fake_images.generate.assert_called_once_with(
-            model="gpt-image-2.5-flare",
+            model="gpt-image-2.6-flare",
             prompt="draw a cat",
         )
         fake_images.edit.assert_not_called()
@@ -555,7 +555,7 @@ class MultimodalUnitTest(unittest.TestCase):
         self.assertIs(result, fake_response)
         fake_images.generate.assert_not_called()
         fake_images.edit.assert_called_once_with(
-            model="gpt-image-2.5-flare",
+            model="gpt-image-2.6-flare",
             image=reference_path.resolve(),
             prompt="edit this",
         )

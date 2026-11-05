@@ -60,12 +60,12 @@ class ImageModelSwitchTest(unittest.TestCase):
         client.images.generate.return_value = response
         client.images.edit.return_value = response
         transitions = (
-            ("/imageprovider", "openai", "gpt-image-2.5-flare"),
-            ("/image", "openai", "gpt-image-2.5-sunburst"),
-            ("/image", "openai", "gpt-image-2.5-flare"),
-            ("/image", "openai", "gpt-image-2.5-sunburst"),
-            ("/imageprovider", "gemini", "gpt-image-2.5-sunburst"),
-            ("/imageprovider", "openai", "gpt-image-2.5-flare"),
+            ("/imageprovider", "openai", "gpt-image-2.6-flare"),
+            ("/image", "openai", "gpt-image-2.6-sunburst"),
+            ("/image", "openai", "gpt-image-2.6-flare"),
+            ("/image", "openai", "gpt-image-2.6-sunburst"),
+            ("/imageprovider", "gemini", "gpt-image-2.6-sunburst"),
+            ("/imageprovider", "openai", "gpt-image-2.6-flare"),
         )
 
         with (
@@ -137,7 +137,7 @@ class ImageModelSwitchTest(unittest.TestCase):
             mock.patch("qq_group_bot._send_group_msg"),
         ):
             os.environ.pop("IMAGE_MODEL_NAME", None)
-            for expected in ("gpt-image-2.5-sunburst", "gpt-image-2.5-flare"):
+            for expected in ("gpt-image-2.6-sunburst", "gpt-image-2.6-flare"):
                 self.assertTrue(self.handler._handle_commands(10001, 20002, "/image"))
                 self.assertEqual(self.manager.openai_image_model, expected)
                 self.assertNotIn("IMAGE_MODEL_NAME", os.environ)
@@ -157,7 +157,7 @@ class ImageModelSwitchTest(unittest.TestCase):
             ("gemini-nano-banana-2.1", "gemini-3-pro-image"),
             ("gemini-3-pro-image", "gemini-nano-banana-2.1"),
         )
-        self.manager.set_openai_image_model("gpt-image-2.5-sunburst")
+        self.manager.set_openai_image_model("gpt-image-2.6-sunburst")
         for current, expected in cases:
             with (
                 self.subTest(current=current),
@@ -171,7 +171,7 @@ class ImageModelSwitchTest(unittest.TestCase):
                     os.environ["GEMINI_IMAGE_MODEL"] = current
                 self.assertTrue(self.handler._handle_commands(10001, 20002, "/image"))
                 self.assertEqual(os.environ["GEMINI_IMAGE_MODEL"], expected)
-                self.assertEqual(self.manager.openai_image_model, "gpt-image-2.5-sunburst")
+                self.assertEqual(self.manager.openai_image_model, "gpt-image-2.6-sunburst")
                 self.assertIn("gemini", send_mock.call_args.args[2])
 
     def test_image_rejects_unsupported_provider_without_changing_models(self) -> None:
@@ -193,7 +193,7 @@ class ImageModelSwitchTest(unittest.TestCase):
                 before = dict(os.environ)
                 self.assertTrue(self.handler._handle_commands(10001, 20002, "/image"))
                 self.assertEqual(dict(os.environ), before)
-                self.assertEqual(self.manager.openai_image_model, "gpt-image-2.5-flare")
+                self.assertEqual(self.manager.openai_image_model, "gpt-image-2.6-flare")
                 self.assertIn("不支持切换生图模型", send_mock.call_args.args[2])
 
     def test_image_rejects_invalid_gemini_model_without_changing_configuration(self) -> None:
@@ -232,15 +232,15 @@ class ImageModelSwitchTest(unittest.TestCase):
             tempfile.TemporaryDirectory() as tmp_dir,
             mock.patch("openai.OpenAI") as factory,
         ):
-            manager = ImageStorageManager(tmp_dir, image_model="gpt-image-2.5-sunburst")
-            self.assertEqual(self.manager.openai_image_model, "gpt-image-2.5-flare")
+            manager = ImageStorageManager(tmp_dir, image_model="gpt-image-2.6-sunburst")
+            self.assertEqual(self.manager.openai_image_model, "gpt-image-2.6-flare")
             manager.generate_image_via_openai("draw a cat")
             factory.return_value.images.generate.assert_called_once_with(
-                model="gpt-image-2.5-sunburst", prompt="draw a cat"
+                model="gpt-image-2.6-sunburst", prompt="draw a cat"
             )
-            manager.set_openai_image_model("gpt-image-2.5-flare")
-            self.manager.set_openai_image_model("gpt-image-2.5-sunburst")
-            self.assertEqual(manager.openai_image_model, "gpt-image-2.5-flare")
+            manager.set_openai_image_model("gpt-image-2.6-flare")
+            self.manager.set_openai_image_model("gpt-image-2.6-sunburst")
+            self.assertEqual(manager.openai_image_model, "gpt-image-2.6-flare")
 
     def test_invalid_model_is_rejected_before_updating_instance(self) -> None:
         """
@@ -252,11 +252,18 @@ class ImageModelSwitchTest(unittest.TestCase):
         Raises:
             AssertionError: 当非法模型未被拒绝或改变了实例状态时抛出。
         """
-        for model in ("", " ", "gpt-image-2", "unknown"):
+        for model in (
+            "",
+            " ",
+            "gpt-image-2",
+            "gpt-image-2.5-flare",
+            "gpt-image-2.5-sunburst",
+            "unknown",
+        ):
             with self.subTest(model=model):
                 with self.assertRaises(AssertionError):
                     self.manager.set_openai_image_model(model)
-                self.assertEqual(self.manager.openai_image_model, "gpt-image-2.5-flare")
+                self.assertEqual(self.manager.openai_image_model, "gpt-image-2.6-flare")
 
     def test_legacy_model_environment_does_not_affect_requests(self) -> None:
         """
@@ -268,7 +275,13 @@ class ImageModelSwitchTest(unittest.TestCase):
         Raises:
             AssertionError: 当环境变量改变默认模型或被写入时抛出。
         """
-        for legacy_model in ("", "gpt-image-2", "gpt-image-2.5-sunburst"):
+        for legacy_model in (
+            "",
+            "gpt-image-2",
+            "gpt-image-2.5-flare",
+            "gpt-image-2.5-sunburst",
+            "gpt-image-2.6-sunburst",
+        ):
             with (
                 self.subTest(legacy_model=legacy_model),
                 tempfile.TemporaryDirectory() as tmp_dir,
@@ -280,11 +293,11 @@ class ImageModelSwitchTest(unittest.TestCase):
                 reference_path.write_bytes(b"reference")
                 manager.generate_image_via_openai("draw a cat")
                 factory.return_value.images.generate.assert_called_once_with(
-                    model="gpt-image-2.5-flare", prompt="draw a cat"
+                    model="gpt-image-2.6-flare", prompt="draw a cat"
                 )
                 manager.generate_image_via_openai("edit the cat", reference_path)
                 factory.return_value.images.edit.assert_called_once_with(
-                    model="gpt-image-2.5-flare",
+                    model="gpt-image-2.6-flare",
                     image=reference_path.resolve(),
                     prompt="edit the cat",
                 )
