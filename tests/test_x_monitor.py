@@ -958,6 +958,26 @@ class XMonitorRenderTests(unittest.TestCase):
             row_classes,
             ["media-row media-row-pair", "media-row media-row-pair"],
         )
+        self.assertNotIn('class="media-stack media-gallery"', html)
+
+    def test_render_media_gallery_balances_row_heights_in_attachment_order(self) -> None:
+        """
+        混合横图与竖图的九个附件应完整保序，并分成高度接近的两行。
+        """
+        payload = build_render_payload()
+        set_render_payload_media(payload, [(600, 900)] * 7 + [(1200, 900)] * 2)
+        (tweet,) = XTweetPayloadParser().parse(payload)
+
+        html = render_tweet_html(tweet, BrowserRenderConfig(width=720))
+
+        rows = html.split('class="media-gallery-row"')[1:]
+        self.assertEqual(
+            [row.count('class="media-gallery-cell"') for row in rows], [5, 4]
+        )
+        self.assertEqual(
+            re.findall(r'src="(https://example\.com/\d+\.jpg)"', html),
+            [f"https://example.com/{index}.jpg" for index in range(1, 10)],
+        )
 
     def test_render_media_layout_keeps_order_for_vertical_horizontal_mix(self) -> None:
         """

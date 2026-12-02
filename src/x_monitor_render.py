@@ -862,6 +862,28 @@ def render_tweet_html(
       border: 0;
       border-radius: 0;
     }}
+    .media-gallery {{
+      gap: 6px;
+    }}
+    .media-gallery-row {{
+      display: grid;
+      align-items: start;
+      gap: 6px;
+    }}
+    .media-gallery-cell {{
+      min-width: 0;
+      overflow: hidden;
+      border-radius: 10px;
+      background: #f7f9f9;
+    }}
+    .media-gallery-cell > :is(.media, .media-preview, .media-placeholder),
+    .media-gallery-cell > .media-preview > :is(.media, .media-placeholder) {{
+      width: 100%;
+      height: 100%;
+      border: 0;
+      border-radius: 0;
+      object-fit: contain;
+    }}
     .media-badge {{
       position: absolute;
       right: 10px;
@@ -1312,9 +1334,83 @@ def _render_media_stack(media: list[XRenderedMedia]) -> str:
     ]
     if not items:
         return ""
+    if len(items) > 4:
+        return _render_media_gallery(items)
     rows = _build_media_layout(items)
     row_html = "".join(_render_media_row(row) for row in rows)
     return '<div class="media-stack">' + row_html + "</div>"
+
+
+def _render_media_gallery(media: list[XRenderedMedia]) -> str:
+    """
+    将五个及以上的附件渲染为等高且铺满宽度的相册行。
+
+    Args:
+        media (list[XRenderedMedia]): 按原顺序排列的媒体。
+
+    Returns:
+        str: 相册 HTML 片段。
+
+    Raises:
+        AssertionError: 当媒体数量少于五个或分行无效时抛出。
+    """
+    ratios = [_media_ratio(item) for item in media]
+    row_sizes = _gallery_row_sizes(ratios)
+    rows: list[str] = []
+    start = 0
+    for size in row_sizes:
+        end = start + size
+        row_ratios = ratios[start:end]
+        columns = " ".join(f"minmax(0, {ratio:.6f}fr)" for ratio in row_ratios)
+        cells = "".join(
+            f'<div class="media-gallery-cell" style="aspect-ratio:{ratio:.6f}">'
+            f'{_render_media(item)}</div>'
+            for item, ratio in zip(media[start:end], row_ratios)
+        )
+        rows.append(
+            f'<div class="media-gallery-row" style="grid-template-columns:{columns}">'
+            f"{cells}</div>"
+        )
+        start = end
+    return '<div class="media-stack media-gallery">' + "".join(rows) + "</div>"
+
+
+def _gallery_row_sizes(ratios: list[float]) -> list[int]:
+    """
+    为相册选取每行两到五个附件的连续分组。
+
+    Args:
+        ratios (list[float]): 按原顺序排列的正宽高比。
+
+    Returns:
+        list[int]: 每行的附件数量。
+
+    Raises:
+        AssertionError: 当附件少于五个或无法组成完整行时抛出。
+    """
+    count = len(ratios)
+    assert count >= 5, "相册至少需要五个附件"
+    target_height_ratio = 0.30
+    scores = [float("inf")] * count + [0.0]
+    best_sizes = [0] * count
+    # 从最后一行向前计算，让每行高度尽量接近可用宽度的 30%。
+    for start in range(count - 2, -1, -1):
+        for size in range(2, min(5, count - start) + 1):
+            end = start + size
+            height_ratio = 1 / sum(ratios[start:end])
+            score = (height_ratio - target_height_ratio) ** 2 + scores[end]
+            if score < scores[start]:
+                scores[start] = score
+                best_sizes[start] = size
+
+    sizes: list[int] = []
+    start = 0
+    while start < count:
+        size = best_sizes[start]
+        assert 2 <= size <= 5, "相册分行未覆盖全部附件"
+        sizes.append(size)
+        start += size
+    return sizes
 
 
 def _build_media_layout(media: list[XRenderedMedia]) -> list[MediaLayoutRow]:
