@@ -74,12 +74,15 @@ def _search_payload() -> dict[str, object]:
     }
 
 
-def _detail_payload() -> dict[str, object]:
+def _detail_payload(fee: int = 8) -> dict[str, object]:
     """
     构造固定的网易云歌曲详情响应。
 
+    Args:
+        fee (int): 歌曲收费类型，默认 8 表示免费歌曲。
+
     Returns:
-        dict[str, object]: 包含歌曲、歌手和封面的详情响应。
+        dict[str, object]: 包含歌曲、歌手、封面和收费类型的详情响应。
 
     Raises:
         None: 本函数不主动抛出异常。
@@ -92,6 +95,7 @@ def _detail_payload() -> dict[str, object]:
                 "name": "海阔天空",
                 "artists": [{"name": "Beyond"}],
                 "album": {"picUrl": "https://image.example/cover.jpg"},
+                "fee": fee,
             }
         ],
     }
@@ -201,7 +205,7 @@ class OneBotMusicCardSenderTests(unittest.TestCase):
     """验证 OneBot 音乐卡片发送参数和业务响应处理。"""
 
     def test_send_builds_signed_json_segment_and_returns_message_id(self) -> None:
-        """发送成功时应构造签名 JSON 音乐段并返回消息 ID。"""
+        """免费歌曲应使用固定播放地址签名，并返回消息 ID。"""
         ark = _signed_ark()
         http_get = mock.Mock(
             side_effect=[
@@ -254,7 +258,10 @@ class OneBotMusicCardSenderTests(unittest.TestCase):
                     "https://apii.xianyuw.cn/api/v1/qq-musicArk",
                     params={
                         "key": "sign-key",
-                        "url": "https://audio.example/song.mp3",
+                        "url": (
+                            "https://api.injahow.cn/meting/"
+                            "?server=netease&type=url&id=1357375695"
+                        ),
                         "song": "海阔天空",
                         "singer": "Beyond",
                         "cover": "https://image.example/cover.jpg",
@@ -282,14 +289,19 @@ class OneBotMusicCardSenderTests(unittest.TestCase):
             timeout=60.0,
         )
 
-    def test_send_passes_playback_url_through_without_probe(self) -> None:
-        """空地址或不可播地址仍应原样交给签名接口并继续发送。"""
-        for playback_url in ("", "https://music.163.com/404"):
-            with self.subTest(playback_url=playback_url):
+    def test_send_uses_direct_url_for_paid_songs_without_probe(self) -> None:
+        """VIP 或付费专辑歌曲应原样使用接口直链签名，不额外探测。"""
+        for fee in (1, 4):
+            with self.subTest(fee=fee):
                 http_get = mock.Mock(
                     side_effect=[
-                        _response(_detail_payload()),
-                        _response({"code": 200, "data": {"url": playback_url}}),
+                        _response(_detail_payload(fee)),
+                        _response(
+                            {
+                                "code": 200,
+                                "data": {"url": "http://audio.example/full.mp3"},
+                            }
+                        ),
                         _response({"code": 200, "data": _signed_ark()}),
                     ]
                 )
@@ -312,9 +324,35 @@ class OneBotMusicCardSenderTests(unittest.TestCase):
                 self.assertEqual(sender.send("1357375695", 123456), "987654")
                 self.assertEqual(http_get.call_count, 3)
                 self.assertEqual(
-                    http_get.call_args.kwargs["params"]["url"], playback_url
+                    http_get.call_args.kwargs["params"]["url"],
+                    "http://audio.example/full.mp3",
                 )
                 http_post.assert_called_once()
+
+    def test_send_rejects_song_without_playback_source(self) -> None:
+        """接口没有返回音源时应报错，且不签名、不发送空卡片。"""
+        for fee in (0, 1):
+            with self.subTest(fee=fee):
+                http_get = mock.Mock(
+                    side_effect=[
+                        _response(_detail_payload(fee)),
+                        _response({"code": 200, "data": {"url": ""}}),
+                    ]
+                )
+                http_post = mock.Mock()
+                sender = OneBotMusicCardSender(
+                    api_base="http://onebot",
+                    http_get=http_get,
+                    http_post=http_post,
+                    signed_api_key="sign-key",
+                )
+
+                with self.assertRaises(NeteaseMusicToolError) as caught:
+                    sender.send("1357375695", 123456)
+
+                self.assertEqual(caught.exception.error_code, "song_unavailable")
+                self.assertEqual(http_get.call_count, 2)
+                http_post.assert_not_called()
 
     def test_send_keeps_legacy_music_segment(self) -> None:
         """关闭内部开关时应继续使用原有 163 音乐段。"""
