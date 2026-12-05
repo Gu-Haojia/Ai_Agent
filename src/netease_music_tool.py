@@ -22,6 +22,12 @@ DEFAULT_ONEBOT_API_BASE = "http://127.0.0.1:3000"
 NETEASE_SONG_DETAIL_API_URL = "https://music.163.com/api/song/detail/"
 XIANYUW_NETEASE_MUSIC_API_URL = "https://apii.xianyuw.cn/api/v1/163-music-search"
 XIANYUW_MUSIC_ARK_API_URL = "https://apii.xianyuw.cn/api/v1/qq-musicArk"
+# 固定地址，每次请求都会 302 到新签发的音频直链，卡片不会因直链过期而失效
+NETEASE_STABLE_PLAYBACK_URL_TEMPLATE = (
+    "https://api.injahow.cn/meting/?server=netease&type=url&id={song_id}"
+)
+# fee=1 为 VIP 歌曲，fee=4 为付费专辑；固定地址对它们只返回试听片段
+NETEASE_PAID_FEE_TYPES = frozenset({1, 4})
 USE_SIGNED_MUSIC_CARD = True
 
 
@@ -363,17 +369,10 @@ class OneBotMusicCardSender:
         assert isinstance(album, dict), "网易云歌曲详情缺少 album"
         cover = album.get("picUrl")
         assert isinstance(cover, str) and cover.strip(), "网易云歌曲详情缺少封面"
+        fee = song.get("fee")
+        assert isinstance(fee, int), "网易云歌曲详情缺少 fee"
 
-        playback_payload = self._get_json(
-            XIANYUW_NETEASE_MUSIC_API_URL,
-            {"key": self._signed_api_key, "id": song_id, "br": "standard"},
-            "网易云播放地址接口",
-        )
-        assert playback_payload.get("code") == 200, "网易云播放地址响应 code 不是 200"
-        playback_data = playback_payload.get("data")
-        assert isinstance(playback_data, dict), "网易云播放地址响应缺少 data"
-        playback_url = playback_data.get("url")
-        assert isinstance(playback_url, str), "网易云播放地址响应缺少 url 字符串"
+        playback_url = self._select_card_playback_url(song_id, fee)
 
         signed_payload = self._get_json(
             XIANYUW_MUSIC_ARK_API_URL,
@@ -403,6 +402,43 @@ class OneBotMusicCardSender:
                 },
             }
         ]
+
+    def _select_card_playback_url(self, song_id: str, fee: int) -> str:
+        """
+        确认歌曲有音源，并按收费类型选择写入卡片的播放地址。
+
+        免费歌曲使用固定地址，播放时才跳转到新直链，因此卡片长期可播；
+        VIP 或付费专辑歌曲使用接口返回的完整音质直链，约 25 分钟后过期。
+
+        Args:
+            song_id (str): 已校验的网易云数字歌曲 ID。
+            fee (int): 网易云歌曲详情中的收费类型。
+
+        Returns:
+            str: 交给签名接口的播放地址。
+
+        Raises:
+            AssertionError: 当播放地址接口响应结构不符合约定时抛出。
+            NeteaseMusicToolError: 当接口请求失败或歌曲没有可用音源时抛出。
+        """
+        playback_payload = self._get_json(
+            XIANYUW_NETEASE_MUSIC_API_URL,
+            {"key": self._signed_api_key, "id": song_id, "br": "standard"},
+            "网易云播放地址接口",
+        )
+        assert playback_payload.get("code") == 200, "网易云播放地址响应 code 不是 200"
+        playback_data = playback_payload.get("data")
+        assert isinstance(playback_data, dict), "网易云播放地址响应缺少 data"
+        direct_url = playback_data.get("url")
+        assert isinstance(direct_url, str), "网易云播放地址响应缺少 url 字符串"
+        if not direct_url.strip():
+            raise NeteaseMusicToolError(
+                "song_unavailable",
+                "该歌曲暂无版权或已下架，无法发送可播放的音乐卡片。",
+            )
+        if fee in NETEASE_PAID_FEE_TYPES:
+            return direct_url.strip()
+        return NETEASE_STABLE_PLAYBACK_URL_TEMPLATE.format(song_id=song_id)
 
     def _get_json(
         self,
