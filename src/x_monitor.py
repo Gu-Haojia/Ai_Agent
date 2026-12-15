@@ -29,7 +29,8 @@ POST_URL = "https://x.com/{username}/status/{post_id}"
 DEFAULT_LIMIT = 5
 MAX_WATCH_TASKS = 99
 DEFAULT_STORE_PATH = ".x_monitor.json"
-USER_PROFILE_FIELDS = "id,name,username,most_recent_tweet_id"
+USER_PROFILE_FIELDS = "id,name,username,most_recent_tweet_id,profile_image_url"
+PROFILE_TTL_SECONDS = 7 * 86400
 USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9_]{1,15}$")
 X_LINK_HOSTS = {"x.com", "twitter.com", "mobile.twitter.com"}
 NEW_POST_NOTICE_ENV = "X_MONITOR_NEW_POST_NOTICE"
@@ -134,11 +135,9 @@ def _tweet_payload_params() -> dict[str, str]:
             "referenced_tweets"
         ),
         "expansions": (
-            "author_id,attachments.media_keys,referenced_tweets.id,"
-            "referenced_tweets.id.author_id,"
+            "attachments.media_keys,referenced_tweets.id,"
             "referenced_tweets.id.attachments.media_keys"
         ),
-        "user.fields": "id,name,username,profile_image_url",
         "media.fields": "media_key,type,url,preview_image_url,width,height,alt_text",
     }
 
@@ -365,6 +364,7 @@ class XUserProfile:
         user_id (str): X 用户 ID。
         username (str): X 用户名。
         name (str): 显示名称。
+        profile_image_url (str): 头像地址。
         most_recent_tweet_id (str): 用户最新推文 ID，可能为空。
     """
 
@@ -372,6 +372,111 @@ class XUserProfile:
     username: str
     name: str
     most_recent_tweet_id: str = ""
+    profile_image_url: str = ""
+
+
+class _ProfileCache:
+    """按用户 ID 持久化展示资料，监控进度始终由任务单独维护。"""
+
+    def __init__(self, store: Path) -> None:
+        """初始化与监控任务文件同目录的隐藏缓存。
+
+        Args:
+            store (Path): 任务文件路径。
+        Returns:
+            None: 无返回值。
+        Raises:
+            ValueError: 文件名无效。
+        """
+        self._path = store.with_name(f".{store.stem.lstrip('.')}.users.json")
+        self._lock = Lock()
+
+    def _write(self, records: dict[str, dict]) -> None:
+        """在锁内原子替换缓存。
+
+        Args:
+            records (dict): 用户资料及获取时间。
+        Returns:
+            None: 无返回值。
+        Raises:
+            OSError: 创建目录或写入失败。
+        """
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        temp = self._path.with_suffix(".json.tmp")
+        temp.write_text(json.dumps(records, ensure_ascii=False), encoding="utf-8")
+        temp.replace(self._path)
+
+    def clear(self) -> None:
+        """清空所有作者资料，不触发查询。
+
+        Args:
+            无。
+        Returns:
+            None: 无返回值。
+        Raises:
+            OSError: 缓存写入失败。
+        """
+        with self._lock:
+            self._write({})
+
+    def resolve(
+        self,
+        lookup: Callable[[], XUserProfile],
+        *,
+        user_id: str = "",
+        username: str = "",
+        fresh: bool = False,
+    ) -> XUserProfile:
+        """按需查询并合并并发请求，初始化进度时强制实时查询。
+
+        Args:
+            lookup (Callable): 实时查询函数。
+            user_id (str): 用户 ID。
+            username (str): 按用户名查询时的账号名。
+            fresh (bool): 是否需要实时最新推文 ID。
+        Returns:
+            XUserProfile: 命中缓存时不含最新推文 ID。
+        Raises:
+            AssertionError: 缓存格式或返回用户 ID 异常。
+            XMonitorToolError: 查询失败。
+            OSError: 缓存读写失败。
+            ValueError: 缓存解析失败。
+        """
+        assert bool(user_id) != bool(username), "必须指定一种账号标识"
+        with self._lock:
+            records = {}
+            if self._path.exists():
+                records = json.loads(self._path.read_text(encoding="utf-8"))
+            assert isinstance(records, dict), "用户资料缓存必须为对象"
+            now = time.time()
+            valid = {
+                uid: row for uid, row in records.items()
+                if 0 <= now - row["timestamp"] < PROFILE_TTL_SECONDS
+            }
+            if not fresh:
+                for uid, row in valid.items():
+                    if uid == user_id or (
+                        username and row["username"].lower() == username.lower()
+                    ):
+                        return XUserProfile(
+                            uid, row["username"], row["name"],
+                            profile_image_url=row["profile_image_url"],
+                        )
+            profile = lookup()
+            assert not user_id or profile.user_id == user_id, "作者 ID 不匹配"
+            # 用户名可能转让，同名旧记录不能再用于按用户名查询。
+            valid = {
+                uid: row for uid, row in valid.items()
+                if row["username"].lower() != profile.username.lower()
+            }
+            valid[profile.user_id] = {
+                "username": profile.username,
+                "name": profile.name,
+                "profile_image_url": profile.profile_image_url,
+                "timestamp": time.time(),
+            }
+            self._write(valid)
+            return profile
 
 
 @dataclass(frozen=True)
@@ -524,6 +629,7 @@ class XAPIClient:
             username=api_username,
             name=name,
             most_recent_tweet_id=most_recent_tweet_id,
+            profile_image_url=str(data.get("profile_image_url") or "").strip(),
         )
 
     def get_user_posts(
@@ -933,6 +1039,39 @@ class XMonitorManager:
         self._usage_capped_notified = False
         self._watch_tasks: list[_XWatchTask] = []
         self._store_path = Path(store_path)
+        self._profiles = _ProfileCache(self._store_path)
+
+    def _profile_by_id(self, user_id: str, fresh: bool = False) -> XUserProfile:
+        """通过共享缓存读取用户资料，实时查询沿用余额告警。
+
+        Args:
+            user_id (str): X 用户 ID。
+            fresh (bool): 是否强制获取最新推文 ID。
+        Returns:
+            XUserProfile: 用户资料。
+        Raises:
+            XMonitorToolError: 用户查询失败。
+            OSError: 缓存读写失败。
+        """
+        return self._profiles.resolve(
+            lambda: self._call_x_api(
+                lambda: self._get_client().get_user_profile_by_id(user_id)
+            ),
+            user_id=user_id,
+            fresh=fresh,
+        )
+
+    def clear_profile_cache(self) -> None:
+        """清空共享用户资料，保留监控任务和进度。
+
+        Args:
+            无。
+        Returns:
+            None: 无返回值。
+        Raises:
+            OSError: 缓存写入失败。
+        """
+        self._profiles.clear()
 
     def latest(self, username: str, limit: int = DEFAULT_LIMIT) -> list[XPostResult]:
         """
@@ -950,8 +1089,9 @@ class XMonitorManager:
             RuntimeError: 当 X API 调用失败时抛出。
         """
         assert limit > 0, "limit 必须大于 0"
-        profile = self._call_x_api(
-            lambda: self._get_client().get_user_profile(username)
+        profile = self._profiles.resolve(
+            lambda: self._call_x_api(lambda: self._get_client().get_user_profile(username)),
+            username=_normalize_username(username),
         )
         page_size = max(DEFAULT_LIMIT, min(100, limit))
         return self._fetch_results(
@@ -1035,8 +1175,10 @@ class XMonitorManager:
         assert interval > 0, "interval 必须大于 0"
         assert limit_per_cycle > 0, "limit_per_cycle 必须大于 0"
         assert notify is not None, "notify 回调不能为空"
-        profile = self._call_x_api(
-            lambda: self._get_client().get_user_profile(normalized)
+        profile = self._profiles.resolve(
+            lambda: self._call_x_api(lambda: self._get_client().get_user_profile(normalized)),
+            username=normalized,
+            fresh=True,
         )
         resolved_username = profile.username.strip()
         resolved_x_user_id = profile.user_id.strip()
@@ -1253,11 +1395,7 @@ class XMonitorManager:
         assert normalized_x_user_id, "持久化记录缺少 X 用户 ID"
         mode = self._restore_mode_from_env()
         if mode == RESTORE_MODE_LATEST:
-            profile = self._call_x_api(
-                lambda: self._get_client().get_user_profile_by_id(
-                    normalized_x_user_id
-                )
-            )
+            profile = self._profile_by_id(normalized_x_user_id, fresh=True)
             restored_username = profile.username.strip()
             restored_x_user_id = profile.user_id.strip()
             restored_since_id = profile.most_recent_tweet_id.strip()
@@ -1294,15 +1432,18 @@ class XMonitorManager:
         normalized_since_id = since_id.strip()
         assert normalized_since_id, "timeline 恢复模式需要持久化 since_id"
         assert normalized_since_id.isdigit(), "since_id 必须为数字"
-        results = self._fetch_results(
-            username,
-            x_user_id,
-            since_id=normalized_since_id,
+        payload = self._call_x_api(
+            lambda: self._get_client().get_user_posts(
+                x_user_id, max_results=DEFAULT_LIMIT, since_id=normalized_since_id
+            )
         )
-        if not results:
-            return normalized_since_id
-        newest = max(results, key=lambda item: _post_id_key(item.post_id))
-        return newest.post_id
+        posts = payload.get("data") or []
+        assert isinstance(posts, list), "X API 推文 data 必须为列表"
+        newest = normalized_since_id
+        for post in posts:
+            assert isinstance(post, dict), "X API 单条推文必须为对象"
+            newest = max(newest, str(post.get("id") or ""), key=_post_id_key)
+        return newest
 
     @staticmethod
     def _restore_mode_from_env() -> str:
@@ -1448,6 +1589,28 @@ class XMonitorManager:
         if not data:
             return []
         assert isinstance(data, list), "X API 推文 data 必须为列表"
+        includes = payload.get("includes") or {}
+        assert isinstance(includes, dict), "X API includes 必须为对象"
+        references = includes.get("tweets") or []
+        assert isinstance(references, list), "X API includes.tweets 必须为列表"
+        original_count = len(user_by_id)
+        for tweet in [*data, *references]:
+            assert isinstance(tweet, dict), "X API 单条推文必须为对象"
+            uid = str(tweet.get("author_id") or "").strip()
+            if not uid or uid in user_by_id:
+                continue
+            profile = self._profile_by_id(uid)
+            user_by_id[uid] = {
+                "id": uid,
+                "username": profile.username,
+                "name": profile.name,
+                "profile_image_url": profile.profile_image_url,
+            }
+        if len(user_by_id) != original_count:
+            payload = {
+                **payload,
+                "includes": {**includes, "users": list(user_by_id.values())},
+            }
         results: list[XPostResult] = []
         for raw_post in data:
             assert isinstance(raw_post, dict), "X API 单条推文必须为对象"

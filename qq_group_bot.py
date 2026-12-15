@@ -2958,6 +2958,11 @@ class QQBotHandler(BaseHTTPRequestHandler):
                 tag=tag,
             )
 
+        if len(argv) == 2 and argv[1].lower() == "update":
+            monitor.clear_profile_cache()
+            _send_to_group("已清空 X 用户资料缓存，下次使用时自动刷新。")
+            return True
+
         if len(argv) >= 2 and argv[1].lower() == "list":
             tasks = monitor.list_watch_tasks()
             if not tasks:
@@ -3243,7 +3248,7 @@ class QQBotHandler(BaseHTTPRequestHandler):
                 "13) /merusearch \"关键词\" [limit] - 查询 Meru 最新在售\n"
                 "14) /meruwatch \"关键词\" <间隔秒> [价格阈值] - 新品监控 (/meruwatch off 停止)\n"
                 "15) /xmonitor 用户 间隔秒 - 监控 X 账号新推文 (/xmonitor 用户 off 停止)\n"
-                "16) /xmonitor list - 查看 X 推文监控任务\n"
+                "16) /xmonitor list - 查看 X 推文监控任务；/xmonitor update - 清空用户资料缓存\n"
                 "17) /xtrans - 切换 X 推文翻译模式\n"
                 "18) /xlink <推文链接> - 解析指定 X 推文并按当前翻译模式发图\n"
                 "19) /dl <链接> - 下载视频并直接发送到群聊\n"

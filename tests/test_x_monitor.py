@@ -21,6 +21,7 @@ from src.x_monitor import (
     NEW_POST_NOTICE_ENV,
     RESTORE_MODE_ENV,
     XAPIClient,
+    XUserProfile,
     XMonitorToolError,
     XMonitorManager,
     XPostResult,
@@ -368,7 +369,8 @@ class XMonitorParseTests(unittest.TestCase):
         self.assertEqual(params["ids"], "1919610000000000001")
         self.assertIn("note_tweet", params["tweet.fields"])
         self.assertIn("referenced_tweets.id", params["expansions"])
-        self.assertIn("profile_image_url", params["user.fields"])
+        self.assertNotIn("user.fields", params)
+        self.assertNotIn("author_id", params["expansions"])
 
     def test_request_json_classifies_usage_capped_before_rate_limit(self) -> None:
         """usage-capped 响应应与普通 HTTP 429 限流区分。
@@ -536,6 +538,7 @@ class XMonitorParseTests(unittest.TestCase):
         params = client.calls[0]["params"]
         self.assertIsInstance(params, dict)
         self.assertIn("most_recent_tweet_id", params["user.fields"])
+        self.assertIn("profile_image_url", params["user.fields"])
         self.assertEqual(profile.most_recent_tweet_id, "12345")
 
     def test_get_user_profile_reports_not_found_as_tool_error(self) -> None:
@@ -657,6 +660,7 @@ class XMonitorParseTests(unittest.TestCase):
         params = client.calls[0]["params"]
         self.assertIsInstance(params, dict)
         self.assertIn("most_recent_tweet_id", params["user.fields"])
+        self.assertIn("profile_image_url", params["user.fields"])
         self.assertEqual(profile.username, "kana_hanaiwa")
         self.assertEqual(profile.most_recent_tweet_id, "67890")
 
@@ -713,6 +717,95 @@ class XMonitorParseTests(unittest.TestCase):
         self.assertIsInstance(params, dict)
         self.assertEqual(params["exclude"], "retweets,replies")
         self.assertEqual(params["since_id"], "99")
+        self.assertNotIn("user.fields", params)
+        self.assertNotIn("author_id", params["expansions"])
+
+    def test_profile_cache_skips_empty_polls_and_failed_lookups(self) -> None:
+        """空轮询不查作者，失败的查询不写缓存。
+
+        Args:
+            无。
+        Returns:
+            None: 无返回值。
+        Raises:
+            AssertionError: 查询次数不符或错误被隐藏。
+        """
+        client = mock.Mock(spec=XAPIClient)
+        client.get_user_posts.return_value = {"meta": {"result_count": 0}}
+        client.get_tweet_by_id.return_value = {
+            "data": [{"id": "123", "author_id": "10", "text": "hello"}]
+        }
+        client.get_user_profile_by_id.side_effect = [
+            XMonitorToolError("upstream_api_error", "查询失败"),
+            XUserProfile("10", "alice", "Alice"),
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            manager = XMonitorManager(client, os.path.join(folder, ".tasks.json"))
+            self.assertEqual(manager._fetch_results("alice", "10", since_id="1"), [])
+            client.get_user_profile_by_id.assert_not_called()
+            url = "https://x.com/alice/status/123"
+            with self.assertRaises(XMonitorToolError):
+                manager.fetch_link(url)
+            self.assertEqual(manager.fetch_link(url).display_name, "Alice")
+            self.assertEqual(client.get_user_profile_by_id.call_count, 2)
+
+    def test_shared_author_cache(self) -> None:
+        """验证监控、引用、链接共享七天缓存及命令重置。
+
+        Args:
+            无。
+        Returns:
+            None: 无返回值。
+        Raises:
+            AssertionError: 查询次数、作者信息或命令行为异常。
+        """
+        client = mock.Mock(spec=XAPIClient)
+        post = {"id": "123", "author_id": "10", "text": "hello",
+                "referenced_tweets": [{"id": "99", "type": "quoted"}]}
+        payload = {"data": [post], "includes": {"tweets": [
+            {"id": "99", "author_id": "20", "text": "quote"}
+        ]}}
+        client.get_user_posts.return_value = payload
+        client.get_tweet_by_id.return_value = payload
+        client.get_user_profile_by_id.side_effect = [
+            XUserProfile("10", "alice", name, profile_image_url="https://example.com/a")
+            if uid == "10" else XUserProfile("20", "bob", "Bob")
+            for name in ("Alice", "New", "Reset") for uid in ("10", "20")
+        ]
+        url = "https://x.com/alice/status/123"
+        with tempfile.TemporaryDirectory() as folder, mock.patch(
+            "src.x_monitor.time.time", return_value=100
+        ) as clock:
+            path = os.path.join(folder, ".tasks.json")
+            manager = XMonitorManager(client, path)
+            self.assertEqual(manager._timeline_since_id("alice", "10", "1"), "123")
+            client.get_user_profile_by_id.assert_not_called()
+            item = manager._fetch_results("alice", "10")[0]
+            users = item.source_payload["includes"]["users"]
+            self.assertEqual(users[0]["profile_image_url"], "https://example.com/a")
+            self.assertEqual(users[1]["username"], "bob")
+            self.assertNotIn("users", payload["includes"])
+            manager = XMonitorManager(client, path)
+            clock.return_value += 7 * 86400 - 1
+            self.assertEqual(manager.fetch_link(url).display_name, "Alice")
+            self.assertEqual(manager.latest("alice")[0].display_name, "Alice")
+            client.get_user_profile.assert_not_called()
+            self.assertEqual(client.get_user_profile_by_id.call_count, 2)
+            clock.return_value += 1
+            with ThreadPoolExecutor(4) as pool:
+                items = list(pool.map(manager.fetch_link, [url] * 4))
+            self.assertEqual([i.display_name for i in items], ["New"] * 4)
+            self.assertEqual(client.get_user_profile_by_id.call_count, 4)
+            handler = QQBotHandler.__new__(QQBotHandler)
+            handler.bot_cfg = SimpleNamespace(api_base="local", access_token="")
+            with mock.patch.object(QQBotHandler, "x_monitor", manager), mock.patch.object(
+                qq_group_bot, "_send_group_msg"
+            ) as send:
+                self.assertTrue(handler._handle_x_monitor_commands(1, 2, ["/xmonitor", "update"]))
+                self.assertIn("已清空", send.call_args.args[2])
+            self.assertEqual(client.get_user_profile_by_id.call_count, 4)
+            self.assertEqual(XMonitorManager(client, path).fetch_link(url).display_name, "Reset")
+            self.assertEqual(client.get_user_profile_by_id.call_count, 6)
 
     def test_fetch_link_builds_single_post_result(self) -> None:
         """
@@ -814,7 +907,7 @@ class XMonitorParseTests(unittest.TestCase):
                 """
                 self.max_results_calls: list[int] = []
 
-            def get_user_profile(self, username: str) -> SimpleNamespace:
+            def get_user_profile(self, username: str) -> XUserProfile:
                 """
                 返回固定用户资料。
 
@@ -822,12 +915,13 @@ class XMonitorParseTests(unittest.TestCase):
                     username (str): X 用户名。
 
                 Returns:
-                    SimpleNamespace: 含 user_id 与 username 的资料对象。
+                    XUserProfile: 含 user_id 与 username 的资料对象。
 
                 Raises:
                     None
                 """
-                return SimpleNamespace(
+                return XUserProfile(
+                    name="Kana",
                     user_id="10",
                     username=username.lstrip("@"),
                     most_recent_tweet_id="12345",
@@ -866,7 +960,9 @@ class XMonitorParseTests(unittest.TestCase):
                 }
 
         client = FakeClient()
-        manager = XMonitorManager(client=client)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        manager = XMonitorManager(client, os.path.join(folder.name, ".tasks.json"))
         results = manager.latest("@kana_hanaiwa", limit=1)
 
         self.assertEqual(client.max_results_calls, [DEFAULT_LIMIT])
@@ -2233,7 +2329,7 @@ class XMonitorWatchTaskTests(unittest.TestCase):
                 self.profile_by_id_calls: list[str] = []
                 self.post_calls: list[tuple[str, str | None]] = []
 
-            def get_user_profile(self, username: str) -> SimpleNamespace:
+            def get_user_profile(self, username: str) -> XUserProfile:
                 """
                 返回带最新推文 ID 的固定用户资料。
 
@@ -2241,19 +2337,20 @@ class XMonitorWatchTaskTests(unittest.TestCase):
                     username (str): X 用户名。
 
                 Returns:
-                    SimpleNamespace: 用户资料。
+                    XUserProfile: 用户资料。
 
                 Raises:
                     None
                 """
                 self.profile_calls.append(username)
-                return SimpleNamespace(
+                return XUserProfile(
+                    name="Kana",
                     user_id="10",
                     username="kana_hanaiwa",
                     most_recent_tweet_id="12345",
                 )
 
-            def get_user_profile_by_id(self, user_id: str) -> SimpleNamespace:
+            def get_user_profile_by_id(self, user_id: str) -> XUserProfile:
                 """
                 记录不应发生的按 ID 查询。
 
@@ -2261,7 +2358,7 @@ class XMonitorWatchTaskTests(unittest.TestCase):
                     user_id (str): X 用户 ID。
 
                 Returns:
-                    SimpleNamespace: 用户资料。
+                    XUserProfile: 用户资料。
 
                 Raises:
                     AssertionError: 本测试不期望调用该方法。
@@ -2293,7 +2390,9 @@ class XMonitorWatchTaskTests(unittest.TestCase):
                 return {"data": []}
 
         client = FakeClient()
-        manager = XMonitorManager(client=client)  # type: ignore[arg-type]
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        manager = XMonitorManager(client, os.path.join(folder.name, ".tasks.json"))  # type: ignore[arg-type]
 
         manager.start_watch(
             "@kana_hanaiwa",
@@ -2319,7 +2418,7 @@ class XMonitorWatchTaskTests(unittest.TestCase):
             返回固定用户资料的客户端替身。
             """
 
-            def get_user_profile(self, username: str) -> SimpleNamespace:
+            def get_user_profile(self, username: str) -> XUserProfile:
                 """
                 返回带最新推文 ID 的固定用户资料。
 
@@ -2327,12 +2426,13 @@ class XMonitorWatchTaskTests(unittest.TestCase):
                     username (str): X 用户名。
 
                 Returns:
-                    SimpleNamespace: 用户资料。
+                    XUserProfile: 用户资料。
 
                 Raises:
                     None
                 """
-                return SimpleNamespace(
+                return XUserProfile(
+                    name="Kana",
                     user_id="10",
                     username=username,
                     most_recent_tweet_id="12345",
@@ -2385,7 +2485,7 @@ class XMonitorWatchTaskTests(unittest.TestCase):
                 self.profile_by_id_calls: list[str] = []
                 self.post_calls: list[tuple[str, str | None]] = []
 
-            def get_user_profile(self, username: str) -> SimpleNamespace:
+            def get_user_profile(self, username: str) -> XUserProfile:
                 """
                 记录不应发生的用户名查询。
 
@@ -2393,7 +2493,7 @@ class XMonitorWatchTaskTests(unittest.TestCase):
                     username (str): X 用户名。
 
                 Returns:
-                    SimpleNamespace: 用户资料。
+                    XUserProfile: 用户资料。
 
                 Raises:
                     AssertionError: 本测试不期望调用该方法。
@@ -2401,7 +2501,7 @@ class XMonitorWatchTaskTests(unittest.TestCase):
                 self.profile_calls.append(username)
                 raise AssertionError("恢复任务不应按用户名查询")
 
-            def get_user_profile_by_id(self, user_id: str) -> SimpleNamespace:
+            def get_user_profile_by_id(self, user_id: str) -> XUserProfile:
                 """
                 返回带最新推文 ID 的固定用户资料。
 
@@ -2409,13 +2509,14 @@ class XMonitorWatchTaskTests(unittest.TestCase):
                     user_id (str): X 用户 ID。
 
                 Returns:
-                    SimpleNamespace: 用户资料。
+                    XUserProfile: 用户资料。
 
                 Raises:
                     None
                 """
                 self.profile_by_id_calls.append(user_id)
-                return SimpleNamespace(
+                return XUserProfile(
+                    name="Kana",
                     user_id=user_id,
                     username="kana_hanaiwa",
                     most_recent_tweet_id="67890",
@@ -2507,7 +2608,7 @@ class XMonitorWatchTaskTests(unittest.TestCase):
                 self.profile_by_id_calls: list[str] = []
                 self.post_calls: list[tuple[str, str | None]] = []
 
-            def get_user_profile_by_id(self, user_id: str) -> SimpleNamespace:
+            def get_user_profile_by_id(self, user_id: str) -> XUserProfile:
                 """
                 记录不应发生的 profile 查询。
 
@@ -2515,7 +2616,7 @@ class XMonitorWatchTaskTests(unittest.TestCase):
                     user_id (str): X 用户 ID。
 
                 Returns:
-                    SimpleNamespace: 用户资料。
+                    XUserProfile: 用户资料。
 
                 Raises:
                     AssertionError: 本测试不期望调用该方法。
@@ -2778,7 +2879,7 @@ class XMonitorWatchTaskTests(unittest.TestCase):
                 """
                 self.post_calls: list[str] = []
 
-            def get_user_profile(self, username: str) -> SimpleNamespace:
+            def get_user_profile(self, username: str) -> XUserProfile:
                 """
                 返回没有最新推文 ID 的用户资料。
 
@@ -2786,12 +2887,13 @@ class XMonitorWatchTaskTests(unittest.TestCase):
                     username (str): X 用户名。
 
                 Returns:
-                    SimpleNamespace: 用户资料。
+                    XUserProfile: 用户资料。
 
                 Raises:
                     None
                 """
-                return SimpleNamespace(
+                return XUserProfile(
+                    name="Kana",
                     user_id="10",
                     username=username,
                     most_recent_tweet_id="",
@@ -2821,7 +2923,9 @@ class XMonitorWatchTaskTests(unittest.TestCase):
                 return {"data": []}
 
         client = FakeClient()
-        manager = XMonitorManager(client=client)  # type: ignore[arg-type]
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        manager = XMonitorManager(client, os.path.join(folder.name, ".tasks.json"))  # type: ignore[arg-type]
 
         with self.assertRaises(AssertionError):
             manager.start_watch(
