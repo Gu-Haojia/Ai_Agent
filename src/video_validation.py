@@ -79,7 +79,9 @@ class VideoValidator:
             [
                 "ffmpeg", "-hide_banner", "-nostdin", "-v", "error",
                 "-xerror", "-err_detect", "explode", "-i", str(path),
-                "-map", "0:v:0", "-map", "0:a?", "-f", "null", "-",
+                "-map", "0:v:0", "-map", "0:a?",
+                # 仅让校验用的空输出采用微秒时间基，避免相邻帧舍入到同一 DTS。
+                "-enc_time_base:v", "1:1000000", "-f", "null", "-",
             ],
             capture_output=True, text=True, check=False, timeout=600,
         )

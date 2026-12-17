@@ -166,6 +166,28 @@ class RealVideoValidationTest(unittest.TestCase):
             "-c:a", "aac", "-movflags", "+faststart", str(self.path),
         ], capture_output=True, check=True)
 
+    def test_close_frame_timestamps_pass_full_decode(self) -> None:
+        """相邻帧时间不同但舍入到同一帧号时仍应通过完整解码。
+
+        Returns:
+            None: 验证时间戳轻微抖动的正常视频可直接发送。
+
+        Raises:
+            subprocess.CalledProcessError: 当合成测试视频失败时抛出。
+            AssertionError: 当校验误拒正常视频或要求转码时抛出。
+        """
+        video = self.root / "jitter.mp4"
+        # 将第 110 号帧提前 21 毫秒，与前一帧仍相隔 13 毫秒。
+        subprocess.run([
+            "ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+            "testsrc2=size=64x32:rate=30:duration=5",
+            "-vf", "settb=1/1000,setpts='PTS-if(eq(N,110),21,0)'",
+            "-enc_time_base", "1:1000", "-fps_mode", "passthrough",
+            "-c:v", "libx264", str(video),
+        ], capture_output=True, check=True)
+        metadata = VideoValidator().validate(video, 5.0)
+        self.assertFalse(metadata.requires_transcode)
+
     def test_real_corrupt_sample_table_is_rejected(self) -> None:
         """重现此次错误码被写进 MP4 帧大小表的产物。
 
