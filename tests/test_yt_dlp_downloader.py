@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import tempfile
@@ -249,6 +250,53 @@ class YtDlpDownloaderTest(unittest.TestCase):
             self.assertIsInstance(send_mock.call_args.args[2], str)
             self.assertIn("下载失败", send_mock.call_args.args[2])
             cleanup_mock.assert_not_called()
+
+    @unittest.skipUnless(_QQ_MODULE_AVAILABLE, "缺少 langgraph 依赖")
+    def test_dl_video_send_response(self) -> None:
+        """验证慢上传、超时和业务拒绝均按发送阶段处理。
+
+        Returns:
+            None: 检查视频等待时间、发送次数及缓存清理条件。
+
+        Raises:
+            AssertionError: 当发送结果误判或发生重复发送时抛出。
+        """
+        handler = object.__new__(QQBotHandler)
+        handler.bot_cfg = SimpleNamespace(
+            api_base="http://fixture.example", access_token="", cmd_allowed_users=(),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "video.mp4"
+            path.write_bytes(b"video")
+            video = DownloadedVideo(path, "https://example.org", "twitter", "测试")
+            for outcome, expected in (
+                (b'{"status":"ok","retcode":0}', ""),
+                (TimeoutError("timed out"), "视频发送超时"),
+                (b'{"status":"failed","retcode":100}', "视频发送失败"),
+            ):
+                response = mock.MagicMock()
+                response.__enter__.return_value.status = 200
+                response.__enter__.return_value.read.return_value = outcome
+                with (
+                    self.subTest(expected=expected),
+                    mock.patch.object(QQBotHandler, "_require_image_storage",
+                                      return_value=ImageStorageManager(directory)),
+                    mock.patch.object(YtDlpVideoDownloader, "download", return_value=video),
+                    mock.patch("qq_group_bot.urlopen", side_effect=[
+                        outcome if isinstance(outcome, TimeoutError) else response, response,
+                    ]) as request,
+                    mock.patch("qq_group_bot._delete_local_video_after_delay") as cleanup,
+                ):
+                    self.assertTrue(handler._handle_commands(1, 2, "/dl https://example.org"))
+                    self.assertEqual(request.call_args_list[0].kwargs["timeout"], 1200)
+                    if expected:
+                        self.assertEqual(request.call_count, 2)
+                        self.assertEqual(request.call_args.kwargs["timeout"], 60)
+                        self.assertIn(expected, json.loads(request.call_args.args[0].data)["message"])
+                        cleanup.assert_not_called()
+                    else:
+                        self.assertEqual(request.call_count, 1)
+                        cleanup.assert_called_once_with(path)
 
     def test_download_uses_auto_extractor_for_x_url(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

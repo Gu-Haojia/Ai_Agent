@@ -757,6 +757,8 @@ def _call_onebot_action(
     action: str,
     payload: dict[str, object],
     access_token: str = "",
+    *,
+    timeout: int = 60,
 ) -> dict[str, object]:
     """调用 NapCat OneBot action 并验证 HTTP 与业务响应。
 
@@ -765,12 +767,14 @@ def _call_onebot_action(
         action (str): OneBot action 名称。
         payload (dict[str, object]): JSON 请求参数。
         access_token (str): API Token，可为空。
+        timeout (int): 网络操作超时秒数。
 
     Returns:
         dict[str, object]: NapCat 返回的业务响应。
 
     Raises:
         AssertionError: 当 action 或请求参数非法时抛出。
+        OSError: 当网络请求失败或超时时抛出。
         RuntimeError: 当 HTTP、JSON 或 NapCat 业务响应失败时抛出。
     """
     normalized_action = action.strip()
@@ -785,7 +789,7 @@ def _call_onebot_action(
         data=json.dumps(payload).encode("utf-8"),
         headers=headers,
     )
-    with urlopen(request, timeout=60) as response:
+    with urlopen(request, timeout=timeout) as response:
         if response.status != 200:
             raise RuntimeError(f"{normalized_action} HTTP {response.status}")
         response_body = response.read().decode("utf-8")
@@ -873,6 +877,13 @@ def _send_group_msg(
         message (MessagePayload): 文本或消息段列表。
         access_token (str): API Token，可为空。
     """
+    # 视频需等待 OneBot 上传至 QQ 并确认业务成功，普通消息保持原有超时。
+    if not isinstance(message, str) and any(part.get("type") == "video" for part in message):
+        _call_onebot_action(
+            api_base, "send_group_msg", {"group_id": group_id, "message": message},
+            access_token, timeout=1200,
+        )
+        return
     url = urljoin(api_base + "/", "send_group_msg")
     payload = {"group_id": group_id, "message": message}
     headers = {"Content-Type": "application/json"}
@@ -3485,14 +3496,6 @@ class QQBotHandler(BaseHTTPRequestHandler):
                 downloaded = downloader.download(
                     target_url, on_download_start=send_download_notice
                 )
-                payload = _build_group_video_message(downloaded.path)
-                _send_group_msg(
-                    self.bot_cfg.api_base,
-                    group_id,
-                    payload,
-                    self.bot_cfg.access_token,
-                )
-                _delete_local_video_after_delay(downloaded.path)
             except AssertionError as e:
                 _send_group_msg(
                     self.bot_cfg.api_base,
@@ -3500,6 +3503,7 @@ class QQBotHandler(BaseHTTPRequestHandler):
                     f"下载失败：{e}",
                     self.bot_cfg.access_token,
                 )
+                return True
             except Exception as e:
                 _send_group_msg(
                     self.bot_cfg.api_base,
@@ -3507,6 +3511,26 @@ class QQBotHandler(BaseHTTPRequestHandler):
                     f"下载失败（内部错误）：{e}",
                     self.bot_cfg.access_token,
                 )
+                return True
+
+            try:
+                payload = _build_group_video_message(downloaded.path)
+                _send_group_msg(
+                    self.bot_cfg.api_base, group_id, payload, self.bot_cfg.access_token,
+                )
+            except TimeoutError:
+                _send_group_msg(
+                    self.bot_cfg.api_base, group_id,
+                    "视频发送超时，QQ 可能仍在上传，暂时无法确认发送结果，请勿重复提交。",
+                    self.bot_cfg.access_token,
+                )
+            except (AssertionError, OSError, RuntimeError) as exc:
+                _send_group_msg(
+                    self.bot_cfg.api_base, group_id, f"视频发送失败：{exc}",
+                    self.bot_cfg.access_token,
+                )
+            else:
+                _delete_local_video_after_delay(downloaded.path)
             return True
 
         if cmd == "/switch" and len(parts) == 1:
