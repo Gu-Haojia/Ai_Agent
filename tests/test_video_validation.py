@@ -223,6 +223,29 @@ class RealVideoValidationTest(unittest.TestCase):
         self.assertEqual(result, self.path)
         self.assertEqual(result.read_bytes(), original)
 
+    def test_full_range_video_is_normalized(self) -> None:
+        """全范围 H.264 转码后应满足 QQ 的像素格式要求。
+
+        Returns:
+            None: 验证全范围输入转换为兼容视频。
+
+        Raises:
+            subprocess.CalledProcessError: 当生成全范围素材失败时抛出。
+            AssertionError: 当输入未覆盖全范围或输出格式不符时抛出。
+        """
+        video = self.root / "full_range.mp4"
+        subprocess.run([
+            "ffmpeg", "-v", "error", "-i", str(self.path),
+            "-vf", "scale=out_range=pc", "-color_range", "pc",
+            "-c:v", "libx264", "-c:a", "copy", str(video),
+        ], capture_output=True, check=True)
+        metadata = VideoValidator().validate(video, 1.0)
+        self.assertEqual(metadata.pixel_format, "yuvj420p")
+        result = YtDlpVideoDownloader(self.root)._compress_if_needed(video, metadata)
+        validated = VideoValidator().validate(result, 1.0)
+        self.assertEqual(validated.pixel_format, "yuv420p")
+        self.assertFalse(validated.requires_transcode)
+
     def test_small_ten_bit_rotated_video_is_normalized(self) -> None:
         """小文件也须统一位深、旋转和像素比例，保留显示比例。
 

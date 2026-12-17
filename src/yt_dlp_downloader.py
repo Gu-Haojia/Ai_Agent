@@ -437,7 +437,7 @@ class YtDlpVideoDownloader:
             "-pix_fmt",
             "yuv420p",
             "-vf",
-            "scale=ceil(iw*sar/2)*2:ceil(ih/2)*2,setsar=1",
+            "scale=ceil(iw*sar/2)*2:ceil(ih/2)*2:out_range=tv,setsar=1",
             "-preset",
             "veryfast",
             "-b:v",
