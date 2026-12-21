@@ -323,6 +323,25 @@ class YtDlpDownloaderTest(unittest.TestCase):
         )
         self.assertTrue(YtDlpVideoDownloader._DEFAULT_FORMAT.endswith("/best"))
 
+    def test_video_size_fits_onebot_request(self) -> None:
+        """验证直发和转码视频经 Base64 编码后都能装入请求体。
+
+        Returns:
+            None: 检查两条路径的最大请求长度。
+
+        Raises:
+            AssertionError: 当视频和消息字段合计超过 SnowLuma 限制时抛出。
+        """
+        envelope = json.dumps({
+            "group_id": 9999999999,
+            "message": [{"type": "video", "data": {"file": "base64://"}}],
+        }).encode("utf-8")
+        for size in (YtDlpVideoDownloader._COMPRESS_TRIGGER_BYTES,
+                     YtDlpVideoDownloader._MAX_SENDABLE_BYTES):
+            with self.subTest(size=size):
+                encoded_size = 4 * ((size + 2) // 3)
+                self.assertLessEqual(len(envelope) + encoded_size, 64 * 1024 * 1024)
+
     def test_download_compresses_video_when_size_exceeds_threshold(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             FakeYoutubeDL.file_bytes = b"x" * 10
@@ -388,7 +407,7 @@ class YtDlpDownloaderTest(unittest.TestCase):
                 mock.patch.object(downloader, "_COMPRESS_TRIGGER_BYTES", 1),
                 mock.patch.object(downloader, "_MAX_SENDABLE_BYTES", 20),
             ):
-                with self.assertRaisesRegex(AssertionError, "压制后视频仍超过 70MB"):
+                with self.assertRaisesRegex(AssertionError, "压制后视频仍超过发送上限"):
                     downloader.download("https://x.com/example/status/1234567890?s=20")
 
     @unittest.skipUnless(_QQ_MODULE_AVAILABLE, "缺少 langgraph 依赖，跳过 QQ 命令测试")

@@ -162,8 +162,9 @@ class YtDlpVideoDownloader:
         "/best"
     )
     _MAX_FILESIZE_BYTES = 512 * 1024 * 1024
-    _COMPRESS_TRIGGER_BYTES = 50 * 1024 * 1024
-    _MAX_SENDABLE_BYTES = 70 * 1024 * 1024
+    # SnowLuma 限制请求体为 64 MiB，48 MiB 视频仅 Base64 就会占满请求体。
+    _MAX_SENDABLE_BYTES = 47 * 1024 * 1024
+    _COMPRESS_TRIGGER_BYTES = _MAX_SENDABLE_BYTES
     _TARGET_SIZE_RATIO = 0.92
     _DEFAULT_AUDIO_BITRATE_KBPS = 128
     _MIN_VIDEO_BITRATE_KBPS = 180
@@ -343,7 +344,7 @@ class YtDlpVideoDownloader:
             metadata.duration_seconds
         )
         if current_size <= self._COMPRESS_TRIGGER_BYTES:
-            # 小文件只做兼容性转换，避免短片按 70MB 预算被设置成极高码率。
+            # 小文件只做兼容性转换，避免短片按最大文件预算被设置成极高码率。
             source_bitrate_kbps = int(current_size * 8 / metadata.duration_seconds / 1000)
             video_bitrate_kbps = min(
                 video_bitrate_kbps,
@@ -364,7 +365,9 @@ class YtDlpVideoDownloader:
             f"path={compressed_path} size={compressed_size} "
             f"video_bitrate={video_bitrate_kbps}k audio_bitrate={audio_bitrate_kbps}k"
         )
-        assert compressed_size <= self._MAX_SENDABLE_BYTES, "压制后视频仍超过 70MB"
+        assert compressed_size <= self._MAX_SENDABLE_BYTES, (
+            f"压制后视频仍超过发送上限：{compressed_size} > {self._MAX_SENDABLE_BYTES} 字节"
+        )
         compressed_metadata = self._validator.validate(
             compressed_path, metadata.duration_seconds
         )
@@ -390,7 +393,7 @@ class YtDlpVideoDownloader:
         total_bitrate_kbps = max(1, int(target_total_bits / duration_seconds / 1000))
         audio_bitrate_kbps = min(self._DEFAULT_AUDIO_BITRATE_KBPS, max(64, total_bitrate_kbps // 5))
         video_bitrate_kbps = total_bitrate_kbps - audio_bitrate_kbps
-        assert video_bitrate_kbps >= self._MIN_VIDEO_BITRATE_KBPS, "视频过长，无法压制到 70MB 内"
+        assert video_bitrate_kbps >= self._MIN_VIDEO_BITRATE_KBPS, "视频过长，无法压制到发送上限以内"
         return video_bitrate_kbps, audio_bitrate_kbps
 
     def _run_ffmpeg_compression(
