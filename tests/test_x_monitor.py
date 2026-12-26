@@ -1556,9 +1556,9 @@ class XMonitorMediaComposeTests(unittest.TestCase):
     验证 X 推文 OneBot 图文消息拼装。
     """
 
-    def test_send_group_msg_uses_sixty_second_timeout(self) -> None:
+    def test_send_group_msg_uses_150_second_timeout(self) -> None:
         """
-        OneBot 发送应等待 60 秒，减少图片消息响应慢导致的误判超时。
+        OneBot 发送应等待 150 秒，减少图片消息响应慢导致的误判超时。
         """
 
         class FakeResponse:
@@ -1607,7 +1607,7 @@ class XMonitorMediaComposeTests(unittest.TestCase):
         ) as mocked:
             _send_group_msg("http://onebot", 123, "hello", "token")
 
-        self.assertEqual(mocked.call_args.kwargs["timeout"], 60)
+        self.assertEqual(mocked.call_args.kwargs["timeout"], 150)
 
     def test_image_builder_uses_translation_mode_env(self) -> None:
         """
